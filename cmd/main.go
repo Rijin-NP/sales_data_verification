@@ -10,7 +10,7 @@ import (
 )
 
 func main() {
-	mongoClient, ctx, err := db.Connect("mongodb://root:TEf0mU28XWN6mUH@127.0.0.1:27017/")
+	mongoClient, ctx, err := db.Connect("mongodb://root:TEf0mU28XWN6mUH@34.68.203.186:27017/")
 	if err != nil {
 		panic(err)
 	}

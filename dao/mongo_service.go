@@ -25,13 +25,25 @@ func (md MongoDBInstance) Collection(dbName, collName string) *mongo.Collection 
 }
 func (md MongoDBInstance) VerifySellers(startDate, endDate time.Time) error {
 	query := queries.GetSellerVerificationQuery(startDate, endDate)
-	profileCursor, err := md.Collection("seller_auth_db", "profiles").Aggregate(context.Background(), query)
+
+	// Retry to handle transient portforward restarts (ThrottleInterval is 30s).
+	var profileCursor *mongo.Cursor
+	var err error
+	for range 5 {
+		profileCursor, err = md.Collection("seller_auth_db", "profiles").Aggregate(context.Background(), query)
+		if err == nil {
+			break
+		}
+		time.Sleep(15 * time.Second)
+	}
 	if err != nil {
 		return err
 	}
 	defer profileCursor.Close(md.Ctx)
 	verifiedSellers := []*models.Profiles{}
-	profileCursor.All(md.Ctx, &verifiedSellers)
+	if err := profileCursor.All(md.Ctx, &verifiedSellers); err != nil {
+		return err
+	}
 
 	verifier, err := NewDashboardVerifier()
 	if err != nil {
