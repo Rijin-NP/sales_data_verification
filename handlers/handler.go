@@ -21,8 +21,8 @@ func (h *Handler) VerifyConnectedSellers(w http.ResponseWriter, r *http.Request)
 
 	var startDate, endDate time.Time
 	if startStr == "" && endStr == "" {
-		now := time.Now()
-		todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+		now := time.Now().UTC()
+		todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 		startDate = todayStart.AddDate(0, 0, -1)
 		endDate = todayStart
 	} else {

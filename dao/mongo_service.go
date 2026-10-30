@@ -72,7 +72,7 @@ func (md MongoDBInstance) UpdateCsv(verifiedSellers []*models.Profiles, verifier
 		if err != nil {
 			return err
 		}
-		createdAtStr := data.CreatedAt.In(time.Local).Format("02-Jan-2006")
+		createdAtStr := data.CreatedAt.UTC().Format("02-Jan-2006")
 		key := data.ProfileId + data.Email + createdAtStr
 		var status, findings, products string
 		products = strconv.FormatInt(productCount, 10)
