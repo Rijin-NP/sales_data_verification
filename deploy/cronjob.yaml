@@ -1,0 +1,59 @@
+# Daily sales data verification on goseller-cluster.
+# Prerequisites (once): see deploy/README.md — Google service account,
+# Workload Identity binding, sheet sharing and the Secret below.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sales-verification
+  namespace: sales
+  annotations:
+    iam.gke.io/gcp-service-account: sales-verification@goseller.iam.gserviceaccount.com
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: sales-data-verification
+  namespace: sales
+spec:
+  schedule: "0 8 * * *"
+  timeZone: Asia/Kolkata
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 3600
+      template:
+        spec:
+          serviceAccountName: sales-verification
+          restartPolicy: Never
+          containers:
+            - name: verify
+              image: us.gcr.io/goseller/sales-data-verification:REPLACE_WITH_GIT_SHA
+              imagePullPolicy: IfNotPresent
+              args: ["-once"]
+              env:
+                - name: MONGO_URI
+                  valueFrom: {secretKeyRef: {name: sales-verification, key: MONGO_URI}}
+                - name: DASHBOARD_ADMIN_EMAIL
+                  valueFrom: {secretKeyRef: {name: sales-verification, key: DASHBOARD_ADMIN_EMAIL}}
+                - name: DASHBOARD_ADMIN_PASSWORD
+                  valueFrom: {secretKeyRef: {name: sales-verification, key: DASHBOARD_ADMIN_PASSWORD}}
+                - name: SLACK_WEBHOOK_URL
+                  valueFrom: {secretKeyRef: {name: sales-verification, key: SLACK_WEBHOOK_URL}}
+                - name: SHEET_ID
+                  valueFrom: {secretKeyRef: {name: sales-verification, key: SHEET_ID}}
+                - name: SHEET_TAB
+                  value: Sheet1
+                - name: DASHBOARD_BASE_URL
+                  value: https://dashboard.sellerapp.com
+              resources:
+                requests: {cpu: 250m, memory: 512Mi}
+                limits: {memory: 1536Mi}
+              volumeMounts:
+                - {name: dshm, mountPath: /dev/shm}
+          volumes:
+            - name: dshm
+              emptyDir: {medium: Memory, sizeLimit: 256Mi}

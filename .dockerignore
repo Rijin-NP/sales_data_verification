@@ -1,0 +1,9 @@
+.git
+bin
+launchd
+deploy
+.vscode
+.kilo
+.kilocode
+.DS_Store
+*.csv

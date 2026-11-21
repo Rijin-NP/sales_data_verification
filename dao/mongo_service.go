@@ -1,16 +1,13 @@
 package service
 
 import (
-	"bufio"
 	"context"
-	"os"
 	"sort"
 	"strconv"
 	"time"
 
 	"dataverification/models"
 	"dataverification/queries"
-	"encoding/csv"
 
 	"go.mongodb.org/mongo-driver/mongo"
 )
@@ -18,6 +15,7 @@ import (
 type MongoDBInstance struct {
 	Client *mongo.Client
 	Ctx    context.Context
+	Store  RowStore
 }
 
 func (md MongoDBInstance) Collection(dbName, collName string) *mongo.Collection {
@@ -26,7 +24,7 @@ func (md MongoDBInstance) Collection(dbName, collName string) *mongo.Collection 
 func (md MongoDBInstance) VerifySellers(startDate, endDate time.Time) error {
 	query := queries.GetSellerVerificationQuery(startDate, endDate)
 
-	// Retry to handle transient portforward restarts (ThrottleInterval is 30s).
+	// Retry to ride out brief Mongo connectivity blips.
 	var profileCursor *mongo.Cursor
 	var err error
 	for range 5 {
@@ -52,13 +50,11 @@ func (md MongoDBInstance) VerifySellers(startDate, endDate time.Time) error {
 		defer verifier.Close()
 	}
 
-	return md.UpdateCsv(verifiedSellers, verifier)
+	return md.UpdateResults(verifiedSellers, verifier)
 }
 
-func (md MongoDBInstance) UpdateCsv(verifiedSellers []*models.Profiles, verifier *DashboardVerifier) error {
-	filePath := "/Users/spurge/Downloads/verification_file.csv"
-
-	headers, existingData, err := readExistingCsvData(filePath)
+func (md MongoDBInstance) UpdateResults(verifiedSellers []*models.Profiles, verifier *DashboardVerifier) error {
+	headers, existingData, err := loadExisting(md.Store)
 	if err != nil {
 		return err
 	}
@@ -105,40 +101,38 @@ func (md MongoDBInstance) UpdateCsv(verifiedSellers []*models.Profiles, verifier
 
 	}
 
-	return writeCsvData(filePath, headers, existingData)
+	return saveSorted(md.Store, headers, existingData)
 }
 
-func readExistingCsvData(filePath string) ([]string, map[string][]string, error) {
-	file, err := os.Open(filePath)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer file.Close()
-	reader := csv.NewReader(bufio.NewReader(file))
-	existingRecords, err := reader.ReadAll()
-	if err != nil {
-		return nil, nil, err
-	}
+// resultColumns is the number of columns UpdateResults reads and writes.
+const resultColumns = 9
 
-	existingData := make(map[string][]string)
-	if len(existingRecords) == 0 {
-		return nil, existingData, nil
+func loadExisting(store RowStore) ([]string, map[string][]string, error) {
+	headers, rows, err := store.Load()
+	if err != nil {
+		return nil, nil, err
 	}
-	headers := existingRecords[0]
-	for _, row := range existingRecords[1:] {
+	if headers == nil {
+		headers = DefaultHeaders
+	}
+	existingData := make(map[string][]string)
+	for _, row := range rows {
+		// Sheets drops trailing empty cells, so pad short rows.
+		for len(row) < resultColumns {
+			row = append(row, "")
+		}
 		key := row[0] + row[3] + row[2]
 		existingData[key] = row
 	}
-
 	return headers, existingData, nil
 }
 
-func writeCsvData(filePath string, headers []string, existingData map[string][]string) error {
+func saveSorted(store RowStore, headers []string, existingData map[string][]string) error {
 	rows := make([][]string, 0, len(existingData))
 	for _, row := range existingData {
 		rows = append(rows, row)
 	}
-	sort.Slice(rows, func(i, j int) bool {
+	sort.SliceStable(rows, func(i, j int) bool {
 		di, erri := time.Parse("02-Jan-2006", rows[i][2])
 		dj, errj := time.Parse("02-Jan-2006", rows[j][2])
 		if erri != nil || errj != nil {
@@ -146,27 +140,7 @@ func writeCsvData(filePath string, headers []string, existingData map[string][]s
 		}
 		return di.Before(dj)
 	})
-
-	file, err := os.OpenFile(filePath, os.O_RDWR|os.O_TRUNC, 0644)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-	writer := csv.NewWriter(bufio.NewWriter(file))
-	defer writer.Flush()
-	if headers != nil {
-		err = writer.Write(headers)
-		if err != nil {
-			return err
-		}
-	}
-	for _, row := range rows {
-		err = writer.Write(row)
-		if err != nil {
-			return err
-		}
-	}
-	return nil
+	return store.Save(headers, rows)
 }
 
 func (md MongoDBInstance) GetRevenueData(geo, profileID string) (revenue float64, err error) {
