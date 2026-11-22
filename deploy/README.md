@@ -2,7 +2,7 @@
 
 The job runs as a Kubernetes CronJob in the `sales` namespace on
 `goseller-cluster`, every day at **08:00 IST**. It verifies sellers created
-yesterday (UTC), writes the results to a Google Sheet and posts the outcome
+yesterday (UTC), adds them to the team's Google Sheet and posts the outcome
 to Slack. Inside the cluster it reaches Mongo over the internal service, so
 there's no IP allowlist to maintain.
 
@@ -13,13 +13,14 @@ Workload Identity already maps to the Google service account
 `sales-apps@goseller.iam.gserviceaccount.com`, so no IAM changes are needed.
 The Sheets API is already enabled on `goseller`.
 
-1. **Results sheet.** Create a Google Sheet, import the existing
-   `verification_file.csv` into its first tab (File → Import → Replace current
-   sheet; untick "Convert text to numbers, dates and formulas"), and share
-   the sheet with `sales-apps@goseller.iam.gserviceaccount.com` as
-   **Editor**. The sheet ID is the long part of its URL:
-   `docs.google.com/spreadsheets/d/<SHEET_ID>/edit`. If the tab isn't named
-   `Sheet1`, change `SHEET_TAB` in `cronjob.yaml`.
+1. **Results sheet.** Results go to the `verification_file` tab of the team's
+   tracking sheet (`SHEET_ID` in the Secret, `SHEET_TAB` in `cronjob.yaml`).
+   The sheet must be shared with `sales-apps@goseller.iam.gserviceaccount.com`
+   as **Editor**. The job only writes columns A–I and expects row 1 to be the
+   header: it updates Status/Findings/Products on rows it already knows
+   (matched by Seller Id + Email + created_at) and inserts new sellers as
+   whole rows under the header, newest first. Other columns and tabs are
+   never touched.
 
 2. **Secret** (fill in real values; don't commit them):
 

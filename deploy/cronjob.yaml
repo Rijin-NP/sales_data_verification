@@ -39,7 +39,7 @@ spec:
                 - name: SHEET_ID
                   valueFrom: {secretKeyRef: {name: sales-verification, key: SHEET_ID}}
                 - name: SHEET_TAB
-                  value: Sheet1
+                  value: verification_file
                 - name: DASHBOARD_BASE_URL
                   value: https://dashboard.sellerapp.com
               resources:

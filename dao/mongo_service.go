@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"sort"
 	"strconv"
 	"time"
 
@@ -54,11 +53,7 @@ func (md MongoDBInstance) VerifySellers(startDate, endDate time.Time) error {
 }
 
 func (md MongoDBInstance) UpdateResults(verifiedSellers []*models.Profiles, verifier *DashboardVerifier) error {
-	headers, existingData, err := loadExisting(md.Store)
-	if err != nil {
-		return err
-	}
-
+	results := make([][]string, 0, len(verifiedSellers))
 	for _, data := range verifiedSellers {
 		revenue, err := md.GetRevenueData(data.Geo, data.ProfileId)
 		if err != nil {
@@ -68,79 +63,27 @@ func (md MongoDBInstance) UpdateResults(verifiedSellers []*models.Profiles, veri
 		if err != nil {
 			return err
 		}
-		createdAtStr := data.CreatedAt.UTC().Format("02-Jan-2006")
-		key := data.ProfileId + data.Email + createdAtStr
-		var status, findings, products string
-		products = strconv.FormatInt(productCount, 10)
+		status := "Synced"
 		if data.LastAnalyzedAt == nil {
 			status = "Syncing"
-		} else {
-			status = "Synced"
 		}
+		var findings string
 		if verifier != nil {
 			findings, _ = verifier.GetFindings(data.AccountId)
 		}
-		if existingRow, found := existingData[key]; found {
-			existingRow[5] = status
-			existingRow[6] = findings
-			existingRow[7] = products
-			existingData[key] = existingRow
-		} else {
-			existingData[key] = []string{
-				data.ProfileId,
-				data.AccountId,
-				createdAtStr,
-				data.Email,
-				data.Geo,
-				status,
-				findings,
-				products,
-				strconv.FormatFloat(revenue, 'f', 2, 64),
-			}
-		}
-
+		results = append(results, []string{
+			data.ProfileId,
+			data.AccountId,
+			data.CreatedAt.UTC().Format(dateLayout),
+			data.Email,
+			data.Geo,
+			status,
+			findings,
+			strconv.FormatInt(productCount, 10),
+			strconv.FormatFloat(revenue, 'f', 2, 64),
+		})
 	}
-
-	return saveSorted(md.Store, headers, existingData)
-}
-
-// resultColumns is the number of columns UpdateResults reads and writes.
-const resultColumns = 9
-
-func loadExisting(store RowStore) ([]string, map[string][]string, error) {
-	headers, rows, err := store.Load()
-	if err != nil {
-		return nil, nil, err
-	}
-	if headers == nil {
-		headers = DefaultHeaders
-	}
-	existingData := make(map[string][]string)
-	for _, row := range rows {
-		// Sheets drops trailing empty cells, so pad short rows.
-		for len(row) < resultColumns {
-			row = append(row, "")
-		}
-		key := row[0] + row[3] + row[2]
-		existingData[key] = row
-	}
-	return headers, existingData, nil
-}
-
-func saveSorted(store RowStore, headers []string, existingData map[string][]string) error {
-	rows := make([][]string, 0, len(existingData))
-	for _, row := range existingData {
-		rows = append(rows, row)
-	}
-	sort.SliceStable(rows, func(i, j int) bool {
-		di, erri := time.Parse("02-Jan-2006", rows[i][2])
-		dj, errj := time.Parse("02-Jan-2006", rows[j][2])
-		if erri != nil || errj != nil {
-			return false
-		}
-		return di.Before(dj)
-	})
-	return store.Save(headers, rows)
+	return md.Store.Upsert(results)
 }
 
 func (md MongoDBInstance) GetRevenueData(geo, profileID string) (revenue float64, err error) {
