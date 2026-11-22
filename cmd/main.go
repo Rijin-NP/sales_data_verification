@@ -23,10 +23,11 @@ import (
 //	CSV_PATH          CSV file when SHEET_ID is unset (default ~/Downloads/verification_file.csv)
 //	DASHBOARD_BASE_URL, DASHBOARD_ADMIN_EMAIL, DASHBOARD_ADMIN_PASSWORD, SLACK_WEBHOOK_URL
 //
-// With -once, the program verifies yesterday (UTC), posts to Slack and exits
-// non-zero on failure. Without it, it serves GET /verify_data on :9070.
+// With -once, the program verifies yesterday (UTC), or the UTC day given by
+// -date YYYY-MM-DD, posts to Slack and exits non-zero on failure. Without it, it serves GET /verify_data on :9070.
 func main() {
 	once := flag.Bool("once", false, "run one verification for yesterday (UTC) and exit")
+	day := flag.String("date", "", "with -once, verify this UTC day (YYYY-MM-DD) instead of yesterday")
 	flag.Parse()
 
 	mongoURI := os.Getenv("MONGO_URI")
@@ -54,6 +55,13 @@ func main() {
 
 	if *once {
 		start, end := handlers.DefaultWindow(time.Now())
+		if *day != "" {
+			d, err := time.Parse(time.DateOnly, *day)
+			if err != nil {
+				log.Fatalf("bad -date %q: want YYYY-MM-DD", *day)
+			}
+			start, end = d, d.AddDate(0, 0, 1)
+		}
 		log.Printf("verifying sellers created %s to %s; results to %s", start.Format(time.DateOnly), end.Format(time.DateOnly), store)
 		if err := handlers.RunAndNotify(service, start, end); err != nil {
 			mongoClient.Disconnect(ctx)
