@@ -8,28 +8,20 @@ there's no IP allowlist to maintain.
 
 ## One-time setup
 
-```sh
-PROJECT=goseller
-GSA=sales-verification@$PROJECT.iam.gserviceaccount.com
+The job runs as the existing `sales-ksa` Kubernetes service account, which
+Workload Identity already maps to the Google service account
+`sales-apps@goseller.iam.gserviceaccount.com`, so no IAM changes are needed.
+The Sheets API is already enabled on `goseller`.
 
-# 1. Google service account the job runs as (no key file: Workload Identity)
-gcloud iam service-accounts create sales-verification --project=$PROJECT \
-  --display-name="Sales data verification job"
-gcloud iam service-accounts add-iam-policy-binding $GSA --project=$PROJECT \
-  --role=roles/iam.workloadIdentityUser \
-  --member="serviceAccount:$PROJECT.svc.id.goog[sales/sales-verification]"
-gcloud services enable sheets.googleapis.com --project=$PROJECT
-```
-
-2. **Results sheet.** Create a Google Sheet, import the existing
+1. **Results sheet.** Create a Google Sheet, import the existing
    `verification_file.csv` into its first tab (File → Import → Replace current
    sheet; untick "Convert text to numbers, dates and formulas"), and share
-   the sheet with `sales-verification@goseller.iam.gserviceaccount.com` as
+   the sheet with `sales-apps@goseller.iam.gserviceaccount.com` as
    **Editor**. The sheet ID is the long part of its URL:
    `docs.google.com/spreadsheets/d/<SHEET_ID>/edit`. If the tab isn't named
    `Sheet1`, change `SHEET_TAB` in `cronjob.yaml`.
 
-3. **Secret** (fill in real values; don't commit them):
+2. **Secret** (fill in real values; don't commit them):
 
 ```sh
 kubectl -n sales create secret generic sales-verification \

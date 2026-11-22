@@ -1,14 +1,7 @@
 # Daily sales data verification on goseller-cluster.
-# Prerequisites (once): see deploy/README.md — Google service account,
-# Workload Identity binding, sheet sharing and the Secret below.
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: sales-verification
-  namespace: sales
-  annotations:
-    iam.gke.io/gcp-service-account: sales-verification@goseller.iam.gserviceaccount.com
----
+# Prerequisites (once): see deploy/README.md — sheet sharing and the Secret.
+# Runs as sales-ksa, which Workload Identity maps to
+# sales-apps@goseller.iam.gserviceaccount.com.
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -27,7 +20,7 @@ spec:
       activeDeadlineSeconds: 3600
       template:
         spec:
-          serviceAccountName: sales-verification
+          serviceAccountName: sales-ksa
           restartPolicy: Never
           containers:
             - name: verify
