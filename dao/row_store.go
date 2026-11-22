@@ -6,6 +6,7 @@ import (
 	"encoding/csv"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"sort"
 	"strconv"
@@ -245,6 +246,8 @@ func (s *SheetStore) Upsert(results [][]string) error {
 		}
 	}
 	plan := planSheetUpsert(existing, results)
+	log.Printf("sheet: %d existing rows, %d results, %d rows to update, %d to insert",
+		max(len(existing)-1, 0), len(results), len(plan.updates), len(plan.inserts))
 
 	// 1. In-place updates of Status/Findings/Products on existing rows.
 	if len(plan.updates) > 0 {
