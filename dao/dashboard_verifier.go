@@ -23,13 +23,18 @@ const (
 	selSubmit   = `button[type="submit"]`
 
 	// A page counts as loaded once no dashboard API call has been in flight
-	// for apiQuietPeriod. It gets at least minPageWait (so the app can start
-	// its requests) and at most maxPageWait, after which it is reported slow.
-	minPageWait    = 800 * time.Millisecond
-	apiQuietPeriod = 1200 * time.Millisecond
-	maxPageWait    = 20 * time.Second
-	renderSettle   = 300 * time.Millisecond
-	pageTimeout    = 35 * time.Second
+	// for apiQuietPeriod, or, for pages that poll, once nothing is in flight
+	// after pollingPageWait. It gets at least minPageWait (so the app can
+	// start its requests). If a single call is still pending at maxPageWait,
+	// the page is reported slow.
+	minPageWait     = 800 * time.Millisecond
+	apiQuietPeriod  = 1200 * time.Millisecond
+	pollingPageWait = 6 * time.Second
+	maxPageWait     = 15 * time.Second
+	// Skeleton placeholders get this much extra time to be replaced by data.
+	skeletonGrace = 8 * time.Second
+	renderSettle  = 300 * time.Millisecond
+	pageTimeout   = 35 * time.Second
 
 	// An API call slower than this is reported as <feature>_api_slow.
 	slowAPICall = 8 * time.Second
@@ -79,20 +84,27 @@ const jsPageCheck = `(function(){
 		/^(no data|no data available|no records found|no records|nothing to show|data not available|no result)/i.test(txt(el))).length;
 	const errorMsg = leaves.filter(el =>
 		/(something went wrong|failed to load|error loading|unable to load|could not load|internal server error|please try again later)/i.test(txt(el))).length;
-	const spinners = [...document.querySelectorAll(
-		'mat-spinner, mat-progress-spinner, mat-progress-bar, [role="progressbar"], .spinner, .loader, [class*="skeleton"]')]
-		.filter(vis).length;
+	const spinEls = [...document.querySelectorAll(
+		'mat-spinner, mat-progress-spinner, .spinner, .loader, [class*="skeleton"]')]
+		.filter(vis);
+	const spinners = spinEls.length;
+	const spinnerDesc = spinEls.slice(0, 3).map(el => {
+		const r = el.getBoundingClientRect();
+		return el.tagName.toLowerCase() + '.' + String(el.className || '').trim().split(/\s+/).slice(0, 3).join('.') +
+			'[' + Math.round(r.width) + 'x' + Math.round(r.height) + ']';
+	}).join(' ');
 	const body = ((document.body && document.body.innerText) || '').trim();
 	const invalid = /(^|[^A-Za-z])(NaN|undefined|Infinity)([^A-Za-z]|$)/.test(body);
-	return {noData, errorMsg, spinners, bodyLen: body.length, invalid};
+	return {noData, errorMsg, spinners, spinnerDesc, bodyLen: body.length, invalid};
 })()`
 
 type pageCheck struct {
-	NoData   int  `json:"noData"`
-	ErrorMsg int  `json:"errorMsg"`
-	Spinners int  `json:"spinners"`
-	BodyLen  int  `json:"bodyLen"`
-	Invalid  bool `json:"invalid"`
+	NoData      int    `json:"noData"`
+	ErrorMsg    int    `json:"errorMsg"`
+	Spinners    int    `json:"spinners"`
+	SpinnerDesc string `json:"spinnerDesc"`
+	BodyLen     int    `json:"bodyLen"`
+	Invalid     bool   `json:"invalid"`
 }
 
 type apiFailure struct {
@@ -103,14 +115,15 @@ type apiFailure struct {
 
 type pageResult struct {
 	name          string
+	elapsed       time.Duration
 	unavailable   bool // redirected back to /seller/dashboard
 	loginRedirect bool // session lost: redirected to a login page
 	timedOut      bool
-	slow          bool // dashboard API calls still running after maxPageWait
+	slow          bool // a dashboard API call still pending at maxPageWait
 	noData        bool
 	jsException   bool
 	errorMessage  bool
-	stuckLoading  bool
+	stuckLoading  bool // spinners/skeletons still visible after skeletonGrace
 	blank         bool
 	invalidValues bool
 }
@@ -220,21 +233,36 @@ func (dv *DashboardVerifier) drain() ([]apiFailure, []string) {
 }
 
 // waitForAPIIdle waits until no dashboard API call has been in flight for
-// apiQuietPeriod. It returns false if the page was still busy at maxPageWait.
+// apiQuietPeriod (see the constants). It returns errPageSlow if a call has
+// been pending since before maxPageWait - pollingPageWait when time runs out.
 func (dv *DashboardVerifier) waitForAPIIdle() chromedp.ActionFunc {
 	return func(ctx context.Context) error {
 		start := time.Now()
 		for {
 			dv.mu.Lock()
 			busy := len(dv.inflight) > 0
+			var oldest time.Duration
+			var oldestURL string
+			for _, r := range dv.inflight {
+				if age := time.Since(r.started); age > oldest {
+					oldest, oldestURL = age, r.url
+				}
+			}
 			quietFor := time.Since(dv.lastActivity)
 			dv.mu.Unlock()
 			elapsed := time.Since(start)
 			if elapsed >= minPageWait && !busy && quietFor >= apiQuietPeriod {
 				return nil
 			}
+			if elapsed >= pollingPageWait && !busy {
+				return nil // page keeps polling, but nothing is outstanding
+			}
 			if elapsed >= maxPageWait {
-				return errPageSlow
+				if oldest >= maxPageWait-pollingPageWait {
+					log.Printf("  still waiting on %s after %.0fs", apiFeature(oldestURL), oldest.Seconds())
+					return errPageSlow
+				}
+				return nil
 			}
 			select {
 			case <-ctx.Done():
@@ -272,6 +300,7 @@ func (dv *DashboardVerifier) switchToSeller(accountId string) error {
 				return err
 			}
 			if !strings.Contains(currentURL, "admin-login") {
+				log.Printf("  switched to %s without login form (now at %s)", accountId, redactQuery(currentURL))
 				return nil // already authenticated
 			}
 			return chromedp.Run(ctx,
@@ -343,9 +372,22 @@ func (dv *DashboardVerifier) crawlPage(name, path string, metrics *overviewMetri
 		return res, af
 	}
 
+	// Skeleton placeholders: give the data a little longer to arrive.
+	for deadline := time.Now().Add(skeletonGrace); check.Spinners > 0 && time.Now().Before(deadline); {
+		if chromedp.Run(ctx, chromedp.Sleep(time.Second), chromedp.Evaluate(jsPageCheck, &check)) != nil {
+			break
+		}
+	}
+
+	// A login URL can be a transient step in the redirect chain; look again.
+	if strings.Contains(landedURL, "login") {
+		_ = chromedp.Run(ctx, chromedp.Sleep(2*time.Second), chromedp.Location(&landedURL))
+	}
+
 	apiFail, jsErr := dv.drain()
 
 	if strings.Contains(landedURL, "login") {
+		log.Printf("  %s: landed on %s", name, redactQuery(landedURL))
 		res.loginRedirect = true
 		return res, apiFail
 	}
@@ -359,6 +401,10 @@ func (dv *DashboardVerifier) crawlPage(name, path string, metrics *overviewMetri
 	res.jsException = len(jsErr) > 0
 	res.errorMessage = check.ErrorMsg > 0
 	res.stuckLoading = check.Spinners > 0
+	if res.stuckLoading {
+		log.Printf("  %s: %d loading placeholders still visible after %s extra: %s",
+			name, check.Spinners, skeletonGrace, check.SpinnerDesc)
+	}
 	res.blank = check.BodyLen < blankPageChars
 	res.invalidValues = check.Invalid
 
@@ -392,7 +438,9 @@ func (dv *DashboardVerifier) GetFindings(accountId string, dbRevenue float64) (s
 		if r.name == "overview" {
 			m = &metrics
 		}
+		t0 := time.Now()
 		res, af := dv.crawlPage(r.name, r.path, m)
+		res.elapsed = time.Since(t0)
 		results = append(results, res)
 		allAPIFail = append(allAPIFail, af...)
 		if res.loginRedirect {
@@ -400,6 +448,12 @@ func (dv *DashboardVerifier) GetFindings(accountId string, dbRevenue float64) (s
 			break
 		}
 	}
+
+	times := make([]string, len(results))
+	for i, r := range results {
+		times[i] = fmt.Sprintf("%s %.1fs", r.name, r.elapsed.Seconds())
+	}
+	log.Printf("  page times: %s", strings.Join(times, ", "))
 
 	findings := buildPageFindings(results)
 	// Deduped API problems: the same failing endpoint on many pages is one finding.
@@ -561,6 +615,14 @@ func parseRevenue(s string) (float64, error) {
 		return 0, err
 	}
 	return val * multiplier, nil
+}
+
+// redactQuery drops the query string (it can carry tokens) for logging.
+func redactQuery(raw string) string {
+	if i := strings.IndexByte(raw, '?'); i >= 0 {
+		return raw[:i] + "?…"
+	}
+	return raw
 }
 
 func sanitize(s string) string {

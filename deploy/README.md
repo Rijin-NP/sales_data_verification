@@ -74,14 +74,14 @@ found.
 | Finding | Meaning |
 |---|---|
 | `<page>_page_timeout` | The page didn't load within 35 s. |
-| `<page>_slow_load` | Dashboard API calls were still running 20 s after opening the page. |
+| `<page>_slow_load` | A dashboard API call was still pending 15 s after opening the page. |
 | `<page>_section_unavailable` | The page redirected back to the home dashboard (not enabled for this seller). |
 | `profit_dashboard_unavailable` | Every profit dashboard tab redirected (replaces the per-tab findings). |
 | `<page>_redirected_to_login` | The admin session was lost; remaining pages were skipped. |
 | `<page>_blank_page` | The page rendered almost no text. |
 | `<page>_no_data` | A "No data" / "No records" placeholder is shown. |
 | `<page>_error_message` | An error message is shown ("Something went wrong", "Failed to load", …). |
-| `<page>_stuck_loading` | A spinner, progress bar or skeleton is still visible after the data loaded. |
+| `<page>_stuck_loading` | Spinners or grey skeleton placeholders are still showing 8 s after the page's API calls finished, i.e. the data never arrived. |
 | `<page>_invalid_values` | The page shows `NaN`, `undefined` or `Infinity`. |
 | `<page>_js_exception` | The page threw an uncaught JavaScript error. |
 | `<feature>_api_error:<status>` | A dashboard API call returned an HTTP error. |
