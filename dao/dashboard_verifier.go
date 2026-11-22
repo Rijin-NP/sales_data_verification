@@ -137,6 +137,8 @@ type DashboardVerifier struct {
 	jsErr        []string
 	inflight     map[network.RequestID]inflightReq
 	lastActivity time.Time
+
+	crawled map[string]crawlOutcome // by account ID, for this run
 }
 
 type inflightReq struct {
@@ -167,7 +169,8 @@ func NewDashboardVerifier() (*DashboardVerifier, error) {
 		log.Printf("chromedp: "+format, args...)
 	}))
 
-	dv := &DashboardVerifier{ctx: ctx, cancel: cancel, inflight: map[network.RequestID]inflightReq{}}
+	dv := &DashboardVerifier{ctx: ctx, cancel: cancel,
+		inflight: map[network.RequestID]inflightReq{}, crawled: map[string]crawlOutcome{}}
 
 	// Track dashboard API calls (for load detection, failures and slowness)
 	// and uncaught JS exceptions throughout the session.
@@ -418,16 +421,40 @@ func (dv *DashboardVerifier) crawlPage(name, path string, metrics *overviewMetri
 	return res, apiFail
 }
 
-// GetFindings logs in as the seller, crawls every dashboard page, and returns
-// a pipe-separated findings string. dbRevenue is the seller's revenue in Mongo,
-// used to cross-check the dashboard's revenue card.
-func (dv *DashboardVerifier) GetFindings(accountId string, dbRevenue float64) (string, error) {
+// crawlOutcome is the result of checking one account's dashboard.
+type crawlOutcome struct {
+	findings []string // page and API findings
+	metrics  overviewMetrics
+}
+
+// GetFindings returns a pipe-separated findings string for an account. The
+// dashboard is crawled once per account per run; marketplaces of the same
+// account reuse that result. If checkRevenue is set, the dashboard's revenue
+// card is cross-checked against dbRevenue (the profile's revenue in Mongo).
+func (dv *DashboardVerifier) GetFindings(accountId string, dbRevenue float64, checkRevenue bool) (string, error) {
 	if accountId == "" {
 		return "no_account_id", nil
 	}
+	out, ok := dv.crawled[accountId]
+	if !ok {
+		out = dv.crawlAccount(accountId)
+		dv.crawled[accountId] = out
+	} else {
+		log.Printf("  reusing dashboard findings already collected for account %s", accountId)
+	}
+	findings := append([]string(nil), out.findings...)
+	if checkRevenue {
+		findings = append(findings, metricFindings(out.metrics, dbRevenue)...)
+	} else if netProfit := metricFindings(overviewMetrics{found: out.metrics.found, netProfit: out.metrics.netProfit}, 0); len(netProfit) > 0 {
+		findings = append(findings, netProfit...)
+	}
+	return strings.Join(findings, "|"), nil
+}
 
+// crawlAccount logs in as the account and crawls every dashboard page.
+func (dv *DashboardVerifier) crawlAccount(accountId string) crawlOutcome {
 	if err := dv.switchToSeller(accountId); err != nil {
-		return "login_failed:" + sanitize(err.Error()), nil
+		return crawlOutcome{findings: []string{"login_failed:" + sanitize(err.Error())}}
 	}
 
 	var results []pageResult
@@ -458,9 +485,7 @@ func (dv *DashboardVerifier) GetFindings(accountId string, dbRevenue float64) (s
 	findings := buildPageFindings(results)
 	// Deduped API problems: the same failing endpoint on many pages is one finding.
 	findings = append(findings, dedupAPIFailures(allAPIFail)...)
-	findings = append(findings, metricFindings(metrics, dbRevenue)...)
-
-	return strings.Join(findings, "|"), nil
+	return crawlOutcome{findings: findings, metrics: metrics}
 }
 
 // buildPageFindings turns per-page results into findings, collapsing the case

@@ -76,7 +76,11 @@ func (md MongoDBInstance) UpdateResults(verifiedSellers []*models.Profiles, veri
 		return createdAt(verifiedSellers[i]).Before(createdAt(verifiedSellers[j]))
 	})
 	sum := Summary{Sellers: len(verifiedSellers)}
-	log.Printf("%d sellers to verify", sum.Sellers)
+	profilesPerAccount := map[string]int{}
+	for _, p := range verifiedSellers {
+		profilesPerAccount[p.AccountId]++
+	}
+	log.Printf("%d seller profiles (%d accounts) to verify", sum.Sellers, len(profilesPerAccount))
 
 	for i, data := range verifiedSellers {
 		t0 := time.Now()
@@ -94,7 +98,9 @@ func (md MongoDBInstance) UpdateResults(verifiedSellers []*models.Profiles, veri
 		}
 		var findings string
 		if verifier != nil {
-			findings, _ = verifier.GetFindings(data.AccountId, revenue)
+			// The dashboard shows one marketplace at a time, so the revenue
+			// cross-check is only meaningful for single-marketplace accounts.
+			findings, _ = verifier.GetFindings(data.AccountId, revenue, profilesPerAccount[data.AccountId] == 1)
 		}
 		row := []string{
 			data.ProfileId,

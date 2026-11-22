@@ -81,3 +81,23 @@ func TestCellValueTypes(t *testing.T) {
 		t.Fatalf("account id should stay text, got %#v", got)
 	}
 }
+
+// One seller connecting many marketplaces at once has one profile per geo;
+// each must get its own row (regression: 23 geos collapsed into one row).
+func TestPlanSheetUpsertKeepsOneRowPerMarketplace(t *testing.T) {
+	existing := [][]string{
+		DefaultHeaders,
+		{"A3SPO8ZIQ9AOVW", "acc", "20-Nov-2026", "Siyasud233@gmail.com", "in", "Syncing", "", "0", "0"},
+	}
+	var results [][]string
+	for _, geo := range []string{"in", "us", "uk", "ca", "ae", "au"} {
+		results = append(results, []string{"A3SPO8ZIQ9AOVW", "acc", "20-Nov-2026", "siyasud233@gmail.com", geo, "Synced", "", "0", "0.00"})
+	}
+	plan := planSheetUpsert(existing, results)
+	if len(plan.updates) != 1 || plan.updates[2] == nil {
+		t.Fatalf("updates = %v, want row 2 (the existing 'in' row)", plan.updates)
+	}
+	if len(plan.inserts) != 5 {
+		t.Fatalf("got %d inserts, want 5 (us, uk, ca, ae, au)", len(plan.inserts))
+	}
+}

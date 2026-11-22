@@ -38,21 +38,28 @@ var DefaultHeaders = []string{"Profile ID", "Account ID", "Created At", "Email",
 
 // RowStore keeps verification results between runs. Upsert takes one full
 // result row per seller: if a row with the same profile ID, email and
-// created-at date exists, its Status, Findings and Products are updated;
+// created-at date and marketplace exists, its Status, Findings and Products are updated;
 // otherwise the row is added.
 type RowStore interface {
 	Upsert(results [][]string) error
 	String() string
 }
 
-// rowKey identifies a seller row. Dates are normalised so "9-Oct-2026" and
-// "09-Oct-2026" match.
+// rowKey identifies a seller row: one per seller ID, email, marketplace and
+// created-at date. (A seller connecting many marketplaces at once has one
+// profile, so one row, per marketplace.) Dates are normalised so
+// "9-Oct-2026" and "09-Oct-2026" match.
 func rowKey(row []string) string {
 	date := strings.TrimSpace(row[colCreatedAt])
 	if t, err := time.Parse("2-Jan-2006", date); err == nil {
 		date = t.Format(dateLayout)
 	}
-	return row[colProfileID] + "|" + row[colEmail] + "|" + date
+	return strings.Join([]string{
+		strings.TrimSpace(row[colProfileID]),
+		strings.ToLower(strings.TrimSpace(row[colEmail])),
+		strings.ToLower(strings.TrimSpace(row[colGeo])),
+		date,
+	}, "|")
 }
 
 func pad(row []string) []string {
