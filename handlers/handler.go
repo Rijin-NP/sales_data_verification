@@ -3,6 +3,7 @@ package handlers
 import (
 	"dataverification/common"
 	dao "dataverification/dao"
+	"fmt"
 	"net/http"
 	"time"
 )
@@ -42,10 +43,14 @@ func DefaultWindow(now time.Time) (time.Time, time.Time) {
 
 // RunAndNotify runs the verification and reports the outcome on Slack.
 func RunAndNotify(service dao.MongoDBInstance, startDate, endDate time.Time) error {
-	if err := service.VerifySellers(startDate, endDate); err != nil {
-		common.SendSlackMessage("Sales data verification FAILED: " + err.Error())
+	day := startDate.Format("02-Jan-2006")
+	sum, err := service.VerifySellers(startDate, endDate)
+	if err != nil {
+		common.SendSlackMessage(fmt.Sprintf("Sales data verification FAILED for %s after %d of %d sellers (%s): %s",
+			day, sum.Written, sum.Sellers, sum.Duration.Round(time.Second), err))
 		return err
 	}
-	common.SendSlackMessage("Sales data verification completed. Findings written to " + service.Store.String() + ".")
+	common.SendSlackMessage(fmt.Sprintf("Sales data verification completed for %s: %d sellers checked, %d with findings, in %s. Results in %s.",
+		day, sum.Sellers, sum.WithFindings, sum.Duration.Round(time.Second), service.Store.String()))
 	return nil
 }

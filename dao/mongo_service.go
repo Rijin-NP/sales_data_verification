@@ -2,6 +2,9 @@ package service
 
 import (
 	"context"
+	"fmt"
+	"log"
+	"sort"
 	"strconv"
 	"time"
 
@@ -20,7 +23,17 @@ type MongoDBInstance struct {
 func (md MongoDBInstance) Collection(dbName, collName string) *mongo.Collection {
 	return md.Client.Database(dbName).Collection(collName)
 }
-func (md MongoDBInstance) VerifySellers(startDate, endDate time.Time) error {
+
+// Summary describes one verification run.
+type Summary struct {
+	Sellers      int // sellers found for the window
+	Written      int // rows written to the store
+	WithFindings int // sellers with at least one dashboard finding
+	Duration     time.Duration
+}
+
+func (md MongoDBInstance) VerifySellers(startDate, endDate time.Time) (Summary, error) {
+	began := time.Now()
 	query := queries.GetSellerVerificationQuery(startDate, endDate)
 
 	// Retry to ride out brief Mongo connectivity blips.
@@ -34,34 +47,46 @@ func (md MongoDBInstance) VerifySellers(startDate, endDate time.Time) error {
 		time.Sleep(15 * time.Second)
 	}
 	if err != nil {
-		return err
+		return Summary{}, err
 	}
 	defer profileCursor.Close(md.Ctx)
 	verifiedSellers := []*models.Profiles{}
 	if err := profileCursor.All(md.Ctx, &verifiedSellers); err != nil {
-		return err
+		return Summary{}, err
 	}
 
 	verifier, err := NewDashboardVerifier()
 	if err != nil {
+		log.Printf("dashboard checks disabled: %v", err)
 		verifier = nil
 	} else {
 		defer verifier.Close()
 	}
 
-	return md.UpdateResults(verifiedSellers, verifier)
+	sum, err := md.UpdateResults(verifiedSellers, verifier)
+	sum.Duration = time.Since(began)
+	return sum, err
 }
 
-func (md MongoDBInstance) UpdateResults(verifiedSellers []*models.Profiles, verifier *DashboardVerifier) error {
-	results := make([][]string, 0, len(verifiedSellers))
-	for _, data := range verifiedSellers {
+// UpdateResults checks each seller and writes its row as soon as it is done,
+// so a run that is cut short keeps the sellers it finished. Sellers are
+// handled oldest first, which leaves the newest at the top of the sheet.
+func (md MongoDBInstance) UpdateResults(verifiedSellers []*models.Profiles, verifier *DashboardVerifier) (Summary, error) {
+	sort.SliceStable(verifiedSellers, func(i, j int) bool {
+		return createdAt(verifiedSellers[i]).Before(createdAt(verifiedSellers[j]))
+	})
+	sum := Summary{Sellers: len(verifiedSellers)}
+	log.Printf("%d sellers to verify", sum.Sellers)
+
+	for i, data := range verifiedSellers {
+		t0 := time.Now()
 		revenue, err := md.GetRevenueData(data.Geo, data.ProfileId)
 		if err != nil {
-			return err
+			return sum, fmt.Errorf("revenue for %s: %w", data.ProfileId, err)
 		}
 		productCount, err := md.GetProductCount(data.Geo, data.ProfileId)
 		if err != nil {
-			return err
+			return sum, fmt.Errorf("product count for %s: %w", data.ProfileId, err)
 		}
 		status := "Synced"
 		if data.LastAnalyzedAt == nil {
@@ -69,21 +94,44 @@ func (md MongoDBInstance) UpdateResults(verifiedSellers []*models.Profiles, veri
 		}
 		var findings string
 		if verifier != nil {
-			findings, _ = verifier.GetFindings(data.AccountId)
+			findings, _ = verifier.GetFindings(data.AccountId, revenue)
 		}
-		results = append(results, []string{
+		row := []string{
 			data.ProfileId,
 			data.AccountId,
-			data.CreatedAt.UTC().Format(dateLayout),
+			createdAt(data).UTC().Format(dateLayout),
 			data.Email,
 			data.Geo,
 			status,
 			findings,
 			strconv.FormatInt(productCount, 10),
 			strconv.FormatFloat(revenue, 'f', 2, 64),
-		})
+		}
+		if err := md.Store.Upsert([][]string{row}); err != nil {
+			return sum, err
+		}
+		sum.Written++
+		if findings != "" {
+			sum.WithFindings++
+		}
+		log.Printf("seller %d/%d %s (%s) %s in %.0fs; findings: %s",
+			i+1, sum.Sellers, data.ProfileId, data.Geo, status, time.Since(t0).Seconds(), orNone(findings))
 	}
-	return md.Store.Upsert(results)
+	return sum, nil
+}
+
+func createdAt(p *models.Profiles) time.Time {
+	if p.CreatedAt == nil {
+		return time.Time{}
+	}
+	return *p.CreatedAt
+}
+
+func orNone(s string) string {
+	if s == "" {
+		return "none"
+	}
+	return s
 }
 
 func (md MongoDBInstance) GetRevenueData(geo, profileID string) (revenue float64, err error) {

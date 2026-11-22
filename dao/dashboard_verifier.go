@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"sort"
@@ -21,7 +22,19 @@ const (
 	selPassword = `input[type="password"], input[name="password"]`
 	selSubmit   = `button[type="submit"]`
 
-	pageRenderWait = 6 * time.Second
+	// A page counts as loaded once no dashboard API call has been in flight
+	// for apiQuietPeriod. It gets at least minPageWait (so the app can start
+	// its requests) and at most maxPageWait, after which it is reported slow.
+	minPageWait    = 800 * time.Millisecond
+	apiQuietPeriod = 1200 * time.Millisecond
+	maxPageWait    = 20 * time.Second
+	renderSettle   = 300 * time.Millisecond
+	pageTimeout    = 35 * time.Second
+
+	// An API call slower than this is reported as <feature>_api_slow.
+	slowAPICall = 8 * time.Second
+	// A page with less visible text than this is reported as blank.
+	blankPageChars = 40
 )
 
 // crawlRoutes are the dashboard pages inspected per seller. name is used in findings.
@@ -42,8 +55,8 @@ var crawlRoutes = []struct {
 	{"ads", "/seller/ppc", false},
 }
 
-// jsMetric extracts a named metric card value from the profit overview page.
-func jsMetric(label string) string {
+// jsMetric extracts the value of the first metric card whose label matches.
+func jsMetric(labelRegex string) string {
 	return fmt.Sprintf(`(function(){
 		const cards = document.querySelectorAll('app-metric-card, mat-card, [class*="card"]');
 		for (const card of cards) {
@@ -53,35 +66,75 @@ func jsMetric(label string) string {
 			}
 		}
 		return '';
-	})()`, "^\\s*"+label)
+	})()`, "^\\s*"+labelRegex)
 }
 
-// jsNoData counts visible "no data" placeholders, ignoring style/script noise.
-const jsNoData = `[...document.querySelectorAll('div,p,span,h1,h2,h3,h4')].filter(el =>
-	el.children.length === 0 && el.offsetParent !== null &&
-	/^(no data|no data available|no records found|no records|nothing to show|data not available|no result)/i.test((el.innerText||'').trim())
-).length`
+// jsPageCheck inspects the rendered page for visible problems.
+const jsPageCheck = `(function(){
+	const vis = el => el.offsetParent !== null;
+	const txt = el => (el.innerText || '').trim();
+	const leaves = [...document.querySelectorAll('div,p,span,h1,h2,h3,h4,td,mat-error,simple-snack-bar')]
+		.filter(el => el.children.length === 0 && vis(el));
+	const noData = leaves.filter(el =>
+		/^(no data|no data available|no records found|no records|nothing to show|data not available|no result)/i.test(txt(el))).length;
+	const errorMsg = leaves.filter(el =>
+		/(something went wrong|failed to load|error loading|unable to load|could not load|internal server error|please try again later)/i.test(txt(el))).length;
+	const spinners = [...document.querySelectorAll(
+		'mat-spinner, mat-progress-spinner, mat-progress-bar, [role="progressbar"], .spinner, .loader, [class*="skeleton"]')]
+		.filter(vis).length;
+	const body = ((document.body && document.body.innerText) || '').trim();
+	const invalid = /(^|[^A-Za-z])(NaN|undefined|Infinity)([^A-Za-z]|$)/.test(body);
+	return {noData, errorMsg, spinners, bodyLen: body.length, invalid};
+})()`
+
+type pageCheck struct {
+	NoData   int  `json:"noData"`
+	ErrorMsg int  `json:"errorMsg"`
+	Spinners int  `json:"spinners"`
+	BodyLen  int  `json:"bodyLen"`
+	Invalid  bool `json:"invalid"`
+}
 
 type apiFailure struct {
+	kind    string // "error" (HTTP >= 400), "failed" (network failure), "slow"
 	status  int
 	feature string
 }
 
 type pageResult struct {
-	name        string
-	unavailable bool
-	timedOut    bool
-	noData      bool
-	jsException bool
+	name          string
+	unavailable   bool // redirected back to /seller/dashboard
+	loginRedirect bool // session lost: redirected to a login page
+	timedOut      bool
+	slow          bool // dashboard API calls still running after maxPageWait
+	noData        bool
+	jsException   bool
+	errorMessage  bool
+	stuckLoading  bool
+	blank         bool
+	invalidValues bool
 }
 
 type DashboardVerifier struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu      sync.Mutex
-	apiFail []apiFailure
-	jsErr   []string
+	mu           sync.Mutex
+	apiFail      []apiFailure
+	jsErr        []string
+	inflight     map[network.RequestID]inflightReq
+	lastActivity time.Time
+}
+
+type inflightReq struct {
+	url     string
+	started time.Time
+}
+
+// isDashboardAPI reports whether a request is one of the dashboard's own data calls.
+func isDashboardAPI(rawURL string, t network.ResourceType) bool {
+	return (t == network.ResourceTypeXHR || t == network.ResourceTypeFetch) &&
+		strings.Contains(rawURL, "sellerapp.com")
 }
 
 func NewDashboardVerifier() (*DashboardVerifier, error) {
@@ -93,23 +146,49 @@ func NewDashboardVerifier() (*DashboardVerifier, error) {
 		chromedp.NoDefaultBrowserCheck,
 	)
 	allocCtx, _ := chromedp.NewExecAllocator(context.Background(), opts...)
-	ctx, cancel := chromedp.NewContext(allocCtx)
+	ctx, cancel := chromedp.NewContext(allocCtx, chromedp.WithErrorf(func(format string, args ...interface{}) {
+		// Newer Chrome sends DOM events chromedp doesn't know; they are harmless.
+		if strings.Contains(format, "unhandled") || strings.Contains(fmt.Sprintf(format, args...), "unhandled node event") {
+			return
+		}
+		log.Printf("chromedp: "+format, args...)
+	}))
 
-	dv := &DashboardVerifier{ctx: ctx, cancel: cancel}
+	dv := &DashboardVerifier{ctx: ctx, cancel: cancel, inflight: map[network.RequestID]inflightReq{}}
 
-	// Capture failed API calls and uncaught JS exceptions throughout the session.
+	// Track dashboard API calls (for load detection, failures and slowness)
+	// and uncaught JS exceptions throughout the session.
 	chromedp.ListenTarget(ctx, func(ev interface{}) {
+		dv.mu.Lock()
+		defer dv.mu.Unlock()
 		switch e := ev.(type) {
+		case *network.EventRequestWillBeSent:
+			if isDashboardAPI(e.Request.URL, e.Type) {
+				dv.inflight[e.RequestID] = inflightReq{url: e.Request.URL, started: time.Now()}
+				dv.lastActivity = time.Now()
+			}
 		case *network.EventResponseReceived:
 			if e.Response.Status >= 400 && strings.Contains(e.Response.URL, "api.sellerapp.com") {
-				dv.mu.Lock()
-				dv.apiFail = append(dv.apiFail, apiFailure{int(e.Response.Status), apiFeature(e.Response.URL)})
-				dv.mu.Unlock()
+				dv.apiFail = append(dv.apiFail, apiFailure{"error", int(e.Response.Status), apiFeature(e.Response.URL)})
+			}
+		case *network.EventLoadingFinished:
+			if r, ok := dv.inflight[e.RequestID]; ok {
+				if time.Since(r.started) > slowAPICall {
+					dv.apiFail = append(dv.apiFail, apiFailure{"slow", 0, apiFeature(r.url)})
+				}
+				delete(dv.inflight, e.RequestID)
+				dv.lastActivity = time.Now()
+			}
+		case *network.EventLoadingFailed:
+			if r, ok := dv.inflight[e.RequestID]; ok {
+				if !e.Canceled {
+					dv.apiFail = append(dv.apiFail, apiFailure{"failed", 0, apiFeature(r.url)})
+				}
+				delete(dv.inflight, e.RequestID)
+				dv.lastActivity = time.Now()
 			}
 		case *runtime.EventExceptionThrown:
-			dv.mu.Lock()
 			dv.jsErr = append(dv.jsErr, e.ExceptionDetails.Text)
-			dv.mu.Unlock()
 		}
 	})
 
@@ -122,7 +201,16 @@ func NewDashboardVerifier() (*DashboardVerifier, error) {
 
 func (dv *DashboardVerifier) Close() { dv.cancel() }
 
-// drain returns and clears the errors captured since the last drain.
+// reset clears everything captured so far, before loading a new page.
+func (dv *DashboardVerifier) reset() {
+	dv.mu.Lock()
+	defer dv.mu.Unlock()
+	dv.apiFail, dv.jsErr = nil, nil
+	dv.inflight = map[network.RequestID]inflightReq{}
+	dv.lastActivity = time.Now()
+}
+
+// drain returns and clears the errors captured since the last reset/drain.
 func (dv *DashboardVerifier) drain() ([]apiFailure, []string) {
 	dv.mu.Lock()
 	defer dv.mu.Unlock()
@@ -130,6 +218,34 @@ func (dv *DashboardVerifier) drain() ([]apiFailure, []string) {
 	dv.apiFail, dv.jsErr = nil, nil
 	return af, je
 }
+
+// waitForAPIIdle waits until no dashboard API call has been in flight for
+// apiQuietPeriod. It returns false if the page was still busy at maxPageWait.
+func (dv *DashboardVerifier) waitForAPIIdle() chromedp.ActionFunc {
+	return func(ctx context.Context) error {
+		start := time.Now()
+		for {
+			dv.mu.Lock()
+			busy := len(dv.inflight) > 0
+			quietFor := time.Since(dv.lastActivity)
+			dv.mu.Unlock()
+			elapsed := time.Since(start)
+			if elapsed >= minPageWait && !busy && quietFor >= apiQuietPeriod {
+				return nil
+			}
+			if elapsed >= maxPageWait {
+				return errPageSlow
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(150 * time.Millisecond):
+			}
+		}
+	}
+}
+
+var errPageSlow = fmt.Errorf("page still loading after %s", maxPageWait)
 
 // switchToSeller points the browser at the given seller, logging in if needed.
 func (dv *DashboardVerifier) switchToSeller(accountId string) error {
@@ -143,10 +259,15 @@ func (dv *DashboardVerifier) switchToSeller(accountId string) error {
 	loginURL := fmt.Sprintf("%s/admin-login?user_id=%s", baseURL, accountId)
 	var currentURL string
 
+	dv.reset()
 	return chromedp.Run(ctx,
 		chromedp.Navigate(loginURL),
-		chromedp.Sleep(2*time.Second),
+		chromedp.WaitReady("body"),
 		chromedp.ActionFunc(func(ctx context.Context) error {
+			// Let the app redirect if the admin session is still valid.
+			if err := dv.waitForAPIIdle().Do(ctx); err != nil && err != errPageSlow {
+				return err
+			}
 			if err := chromedp.Location(&currentURL).Do(ctx); err != nil {
 				return err
 			}
@@ -170,7 +291,7 @@ func (dv *DashboardVerifier) switchToSeller(accountId string) error {
 						if !strings.Contains(currentURL, "admin-login") {
 							return nil
 						}
-						time.Sleep(500 * time.Millisecond)
+						time.Sleep(300 * time.Millisecond)
 					}
 					return fmt.Errorf("still on login page after 20s")
 				}),
@@ -179,45 +300,82 @@ func (dv *DashboardVerifier) switchToSeller(accountId string) error {
 	)
 }
 
-// crawlPage navigates to one route and reports its state plus any API failures.
-func (dv *DashboardVerifier) crawlPage(name, path string) (pageResult, []apiFailure) {
-	baseURL := os.Getenv("DASHBOARD_BASE_URL")
-	dv.drain() // discard errors from the previous page
+// overviewMetrics are metric-card values read from the profit overview page.
+type overviewMetrics struct {
+	found      bool
+	netProfit  string
+	revenueStr string
+}
 
-	ctx, cancel := context.WithTimeout(dv.ctx, 30*time.Second)
+// crawlPage navigates to one route, waits for its API calls to settle and
+// reports its state plus any API failures.
+func (dv *DashboardVerifier) crawlPage(name, path string, metrics *overviewMetrics) (pageResult, []apiFailure) {
+	baseURL := os.Getenv("DASHBOARD_BASE_URL")
+	dv.reset()
+
+	ctx, cancel := context.WithTimeout(dv.ctx, pageTimeout)
 	defer cancel()
 
-	var landedURL string
-	var noDataCount int
+	res := pageResult{name: name}
 	err := chromedp.Run(ctx,
 		chromedp.Navigate(baseURL+path),
 		chromedp.WaitReady("body"),
-		chromedp.Sleep(pageRenderWait),
-		chromedp.Location(&landedURL),
-		chromedp.Evaluate(jsNoData, &noDataCount),
 	)
-	res := pageResult{name: name}
+	if err == nil {
+		if idleErr := dv.waitForAPIIdle().Do(ctx); idleErr == errPageSlow {
+			res.slow = true
+		} else {
+			err = idleErr
+		}
+	}
+	var landedURL string
+	var check pageCheck
+	if err == nil {
+		err = chromedp.Run(ctx,
+			chromedp.Sleep(renderSettle),
+			chromedp.Location(&landedURL),
+			chromedp.Evaluate(jsPageCheck, &check),
+		)
+	}
 	if err != nil {
 		res.timedOut = true
-		return res, nil
+		af, _ := dv.drain()
+		return res, af
 	}
 
 	apiFail, jsErr := dv.drain()
 
+	if strings.Contains(landedURL, "login") {
+		res.loginRedirect = true
+		return res, apiFail
+	}
 	// A route that bounces back to /seller/dashboard is unavailable for this seller.
 	if path != "/seller/dashboard" && strings.Contains(landedURL, "/seller/dashboard") {
 		res.unavailable = true
 		return res, apiFail
 	}
 
-	res.noData = noDataCount > 0
+	res.noData = check.NoData > 0
 	res.jsException = len(jsErr) > 0
+	res.errorMessage = check.ErrorMsg > 0
+	res.stuckLoading = check.Spinners > 0
+	res.blank = check.BodyLen < blankPageChars
+	res.invalidValues = check.Invalid
+
+	if metrics != nil {
+		_ = chromedp.Run(ctx,
+			chromedp.Evaluate(jsMetric("Net Profit"), &metrics.netProfit),
+			chromedp.Evaluate(jsMetric("(Total )?(Sales|Revenue)"), &metrics.revenueStr),
+		)
+		metrics.found = true
+	}
 	return res, apiFail
 }
 
 // GetFindings logs in as the seller, crawls every dashboard page, and returns
-// a pipe-separated finding string for the CSV.
-func (dv *DashboardVerifier) GetFindings(accountId string) (string, error) {
+// a pipe-separated findings string. dbRevenue is the seller's revenue in Mongo,
+// used to cross-check the dashboard's revenue card.
+func (dv *DashboardVerifier) GetFindings(accountId string, dbRevenue float64) (string, error) {
 	if accountId == "" {
 		return "no_account_id", nil
 	}
@@ -228,19 +386,25 @@ func (dv *DashboardVerifier) GetFindings(accountId string) (string, error) {
 
 	var results []pageResult
 	var allAPIFail []apiFailure
+	var metrics overviewMetrics
 	for _, r := range crawlRoutes {
-		res, af := dv.crawlPage(r.name, r.path)
+		var m *overviewMetrics
+		if r.name == "overview" {
+			m = &metrics
+		}
+		res, af := dv.crawlPage(r.name, r.path, m)
 		results = append(results, res)
 		allAPIFail = append(allAPIFail, af...)
+		if res.loginRedirect {
+			// The session is gone; the remaining pages would all say the same.
+			break
+		}
 	}
 
 	findings := buildPageFindings(results)
-
-	// Deduped API errors — the same failing endpoint on many pages is one finding.
+	// Deduped API problems: the same failing endpoint on many pages is one finding.
 	findings = append(findings, dedupAPIFailures(allAPIFail)...)
-
-	// UI-only metric checks (no DB comparison).
-	findings = append(findings, dv.metricFindings()...)
+	findings = append(findings, metricFindings(metrics, dbRevenue)...)
 
 	return strings.Join(findings, "|"), nil
 }
@@ -266,7 +430,7 @@ func allProfitTabsDown(results []pageResult) bool {
 	for i, r := range crawlRoutes {
 		if r.isProfit {
 			total++
-			if results[i].unavailable {
+			if i < len(results) && results[i].unavailable {
 				down++
 			}
 		}
@@ -279,12 +443,33 @@ func pageFindings(res pageResult, isProfit, allProfitDown bool) []string {
 	if res.timedOut {
 		return []string{res.name + "_page_timeout"}
 	}
+	if res.loginRedirect {
+		return []string{res.name + "_redirected_to_login"}
+	}
 	var f []string
 	if res.unavailable && !(isProfit && allProfitDown) {
 		f = append(f, res.name+"_section_unavailable")
 	}
+	if res.unavailable {
+		return f
+	}
+	if res.slow {
+		f = append(f, res.name+"_slow_load")
+	}
+	if res.blank {
+		f = append(f, res.name+"_blank_page")
+	}
 	if res.noData {
 		f = append(f, res.name+"_no_data")
+	}
+	if res.errorMessage {
+		f = append(f, res.name+"_error_message")
+	}
+	if res.stuckLoading {
+		f = append(f, res.name+"_stuck_loading")
+	}
+	if res.invalidValues {
+		f = append(f, res.name+"_invalid_values")
 	}
 	if res.jsException {
 		f = append(f, res.name+"_js_exception")
@@ -292,26 +477,23 @@ func pageFindings(res pageResult, isProfit, allProfitDown bool) []string {
 	return f
 }
 
-// metricFindings inspects the overview page's metric cards for UI-only anomalies.
-func (dv *DashboardVerifier) metricFindings() []string {
-	baseURL := os.Getenv("DASHBOARD_BASE_URL")
-	ctx, cancel := context.WithTimeout(dv.ctx, 25*time.Second)
-	defer cancel()
-
-	var netProfitStr string
-	err := chromedp.Run(ctx,
-		chromedp.Navigate(baseURL+"/seller/profit-dashboard/overview"),
-		chromedp.WaitReady("body"),
-		chromedp.Sleep(pageRenderWait),
-		chromedp.Evaluate(jsMetric("Net Profit"), &netProfitStr),
-	)
-	if err != nil {
+// metricFindings checks the overview metric cards: negative net profit, and
+// revenue that is zero on one side (dashboard vs Mongo) but not the other.
+func metricFindings(m overviewMetrics, dbRevenue float64) []string {
+	if !m.found {
 		return nil
 	}
-
 	var findings []string
-	if netProfit, err := parseRevenue(netProfitStr); err == nil && netProfit < 0 {
+	if netProfit, err := parseRevenue(m.netProfit); err == nil && netProfit < 0 {
 		findings = append(findings, "net_profit_negative")
+	}
+	if dashRevenue, err := parseRevenue(m.revenueStr); err == nil {
+		switch {
+		case dashRevenue == 0 && dbRevenue > 0:
+			findings = append(findings, "dashboard_revenue_zero_db_has_sales")
+		case dashRevenue > 0 && dbRevenue == 0:
+			findings = append(findings, "dashboard_has_revenue_db_zero")
+		}
 	}
 	return findings
 }
@@ -339,12 +521,20 @@ func apiFeature(raw string) string {
 	return "api"
 }
 
-// dedupAPIFailures collapses repeated endpoint failures into one finding each.
+// dedupAPIFailures collapses repeated endpoint problems into one finding each.
 func dedupAPIFailures(fails []apiFailure) []string {
 	seen := map[string]bool{}
 	var out []string
 	for _, f := range fails {
-		finding := fmt.Sprintf("%s_api_error:%d", f.feature, f.status)
+		var finding string
+		switch f.kind {
+		case "failed":
+			finding = f.feature + "_api_failed"
+		case "slow":
+			finding = f.feature + "_api_slow"
+		default:
+			finding = fmt.Sprintf("%s_api_error:%d", f.feature, f.status)
+		}
 		if !seen[finding] {
 			seen[finding] = true
 			out = append(out, finding)

@@ -62,3 +62,36 @@ Slack and the job shows as Failed.
 To use the sheet locally, run
 `gcloud auth application-default login --scopes=https://www.googleapis.com/auth/spreadsheets,https://www.googleapis.com/auth/cloud-platform`
 first.
+
+## What the Findings column means
+
+Each seller's dashboard is opened as that seller (admin login) and these
+pages are checked: `home`, the profit dashboard tabs (`overview`, `revenue`,
+`profits`, `inventory`, `regional_inventory`, `refunds`, `traffic`,
+`catalog`) and `ads`. Findings are joined with `|`; empty means nothing was
+found.
+
+| Finding | Meaning |
+|---|---|
+| `<page>_page_timeout` | The page didn't load within 35 s. |
+| `<page>_slow_load` | Dashboard API calls were still running 20 s after opening the page. |
+| `<page>_section_unavailable` | The page redirected back to the home dashboard (not enabled for this seller). |
+| `profit_dashboard_unavailable` | Every profit dashboard tab redirected (replaces the per-tab findings). |
+| `<page>_redirected_to_login` | The admin session was lost; remaining pages were skipped. |
+| `<page>_blank_page` | The page rendered almost no text. |
+| `<page>_no_data` | A "No data" / "No records" placeholder is shown. |
+| `<page>_error_message` | An error message is shown ("Something went wrong", "Failed to load", …). |
+| `<page>_stuck_loading` | A spinner, progress bar or skeleton is still visible after the data loaded. |
+| `<page>_invalid_values` | The page shows `NaN`, `undefined` or `Infinity`. |
+| `<page>_js_exception` | The page threw an uncaught JavaScript error. |
+| `<feature>_api_error:<status>` | A dashboard API call returned an HTTP error. |
+| `<feature>_api_failed` | A dashboard API call failed at the network level. |
+| `<feature>_api_slow` | A dashboard API call took more than 8 s. |
+| `net_profit_negative` | The overview's Net Profit card is negative. |
+| `dashboard_revenue_zero_db_has_sales` | The overview's revenue card shows 0, but Mongo has revenue for the seller (since May 2025). |
+| `dashboard_has_revenue_db_zero` | The overview shows revenue, but Mongo has none. |
+| `login_failed:<reason>` | Couldn't switch the admin session to this seller. |
+
+Rows are written one seller at a time, so a run that is cut short keeps
+the sellers it finished. The job log has one line per seller, and Slack
+gets a summary (sellers checked, how many had findings, run time).
