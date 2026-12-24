@@ -1,6 +1,5 @@
 .git
 bin
-launchd
 deploy
 .vscode
 .kilo
